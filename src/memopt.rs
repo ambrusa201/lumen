@@ -52,9 +52,69 @@ struct PowerThrottlingState {
 type FnSetProcessInformation = unsafe extern "system" fn(HANDLE, u32, *const c_void, u32) -> i32;
 type FnNtQueryInformationProcess =
     unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32;
+type FnGlobalMemoryStatusEx = unsafe extern "system" fn(*mut MemoryStatusEx) -> i32;
+
+#[repr(C)]
+struct MemoryStatusEx {
+    dw_length: u32,
+    dw_memory_load: u32,
+    ull_total_phys: u64,
+    ull_avail_phys: u64,
+    ull_total_page_file: u64,
+    ull_avail_page_file: u64,
+    ull_total_virtual: u64,
+    ull_avail_virtual: u64,
+    ull_avail_extended_virtual: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SystemMemInfo {
+    pub load_pct: u32,
+    pub total_phys_mb: f64,
+    pub avail_phys_mb: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OomAction {
+    AutoReload,
+    FallbackManual,
+}
+
+#[derive(Debug, Default)]
+pub struct OomGuard {
+    pub recoveries: u32,
+    pub window_start: Option<Instant>,
+    pub relief_until: Option<Instant>,
+}
+
+impl OomGuard {
+    pub fn record_crash(&mut self, now: Instant) -> OomAction {
+        let reset = self
+            .window_start
+            .is_none_or(|start| now.saturating_duration_since(start).as_secs() >= 60);
+        if reset {
+            self.window_start = Some(now);
+            self.recoveries = 1;
+        } else {
+            self.recoveries += 1;
+        }
+        if self.recoveries <= 2 {
+            self.relief_until = Some(now + std::time::Duration::from_secs(90));
+            OomAction::AutoReload
+        } else {
+            self.relief_until = Some(now + std::time::Duration::from_secs(120));
+            OomAction::FallbackManual
+        }
+    }
+
+    pub fn in_relief(&self, now: Instant) -> bool {
+        self.relief_until.is_some_and(|until| now < until)
+    }
+}
 
 static SET_PROC_INFO: OnceLock<Option<FnSetProcessInformation>> = OnceLock::new();
 static NT_QUERY_PROC: OnceLock<Option<FnNtQueryInformationProcess>> = OnceLock::new();
+static GLOBAL_MEM_STATUS: OnceLock<Option<FnGlobalMemoryStatusEx>> = OnceLock::new();
 static CPU_HIST: OnceLock<Mutex<HashMap<u32, (u64, Instant)>>> = OnceLock::new();
 static ROLE_CACHE: OnceLock<Mutex<HashMap<u32, ProcRole>>> = OnceLock::new();
 static TRIM_COOLDOWN: OnceLock<Mutex<HashMap<u32, Instant>>> = OnceLock::new();
@@ -81,6 +141,58 @@ fn nt_query_proc_fn() -> Option<FnNtQueryInformationProcess> {
         let p = GetProcAddress(h, b"NtQueryInformationProcess\0".as_ptr())?;
         Some(std::mem::transmute::<_, FnNtQueryInformationProcess>(p))
     })
+}
+
+fn global_mem_status_fn() -> Option<FnGlobalMemoryStatusEx> {
+    *GLOBAL_MEM_STATUS.get_or_init(|| unsafe {
+        let name: Vec<u16> = "kernel32.dll\0".encode_utf16().collect();
+        let h = GetModuleHandleW(name.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let p = GetProcAddress(h, b"GlobalMemoryStatusEx\0".as_ptr())?;
+        Some(std::mem::transmute::<_, FnGlobalMemoryStatusEx>(p))
+    })
+}
+
+/// Queries current physical memory load and available RAM from Windows.
+pub fn system_memory_info() -> SystemMemInfo {
+    let mut ms: MemoryStatusEx = unsafe { std::mem::zeroed() };
+    ms.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+    if let Some(f) = global_mem_status_fn() {
+        if unsafe { f(&mut ms) } != 0 {
+            const MB: f64 = 1024.0 * 1024.0;
+            return SystemMemInfo {
+                load_pct: ms.dw_memory_load,
+                total_phys_mb: ms.ull_total_phys as f64 / MB,
+                avail_phys_mb: ms.ull_avail_phys as f64 / MB,
+            };
+        }
+    }
+    SystemMemInfo {
+        load_pct: 50,
+        total_phys_mb: 8192.0,
+        avail_phys_mb: 4096.0,
+    }
+}
+
+/// Computes a safe V8 old-space heap limit (MB) scaled to system RAM to prevent
+/// Out-of-Memory aborts on heavy SPAs such as YouTube or Spotify.
+pub fn recommended_v8_heap_mb(total_phys_mb: f64) -> u32 {
+    if total_phys_mb >= 12_000.0 {
+        640
+    } else if total_phys_mb >= 7_500.0 {
+        512
+    } else if total_phys_mb >= 3_800.0 {
+        384
+    } else {
+        256
+    }
+}
+
+/// Computes a safe WebView2 renderer process limit scaled to system RAM.
+pub fn recommended_renderer_limit(total_phys_mb: f64) -> u32 {
+    if total_phys_mb >= 7_500.0 { 3 } else { 2 }
 }
 
 fn cpu_hist() -> &'static Mutex<HashMap<u32, (u64, Instant)>> {
@@ -575,5 +687,42 @@ mod tests {
             ProcRole::Utility
         );
         assert_eq!(classify_cmdline("msedgewebview2.exe --embedded-browser-webview=1"), ProcRole::Browser);
+    }
+
+    #[test]
+    fn system_mem_and_adaptive_oom_guard_work() {
+        let info = system_memory_info();
+        assert!(info.total_phys_mb > 512.0);
+        assert!(info.avail_phys_mb >= 0.0);
+
+        assert_eq!(recommended_v8_heap_mb(16_384.0), 640);
+        assert_eq!(recommended_v8_heap_mb(8_192.0), 512);
+        assert_eq!(recommended_v8_heap_mb(4_096.0), 384);
+        assert_eq!(recommended_v8_heap_mb(2_048.0), 256);
+
+        assert_eq!(recommended_renderer_limit(16_384.0), 3);
+        assert_eq!(recommended_renderer_limit(4_096.0), 2);
+
+        let t0 = Instant::now();
+        let mut g = OomGuard::default();
+        assert!(!g.in_relief(t0));
+        assert_eq!(g.record_crash(t0), OomAction::AutoReload);
+        assert!(g.in_relief(t0 + std::time::Duration::from_secs(10)));
+        assert_eq!(
+            g.record_crash(t0 + std::time::Duration::from_secs(5)),
+            OomAction::AutoReload
+        );
+        assert_eq!(
+            g.record_crash(t0 + std::time::Duration::from_secs(10)),
+            OomAction::FallbackManual
+        );
+        assert!(g.in_relief(t0 + std::time::Duration::from_secs(100)));
+        assert!(!g.in_relief(t0 + std::time::Duration::from_secs(140)));
+
+        // Counter resets after the 60s crash window
+        assert_eq!(
+            g.record_crash(t0 + std::time::Duration::from_secs(80)),
+            OomAction::AutoReload
+        );
     }
 }

@@ -1697,21 +1697,31 @@ fn on_timer(s: &mut State, hwnd: HWND) {
         if s.last_ram_poll.elapsed() >= Duration::from_secs(2) {
             s.last_ram_poll = Instant::now();
             let old_ws = s.ram_ws_mb.round() as i64;
+            let sys_mem = memopt::system_memory_info();
+            if sys_mem.avail_phys_mb < 600.0 || sys_mem.load_pct >= 88 {
+                s.wv.suspend_background_tabs(true);
+                for did in s.wv.discard_idle_tabs() {
+                    if let Some(idx) = s.tab_idx_by_id(did) {
+                        s.tabs[idx].discarded = true;
+                    }
+                }
+            }
             let (ws, priv_u, procs) = memopt::tree_memory_mb();
             s.ram_ws_mb = ws;
             s.ram_priv_mb = priv_u;
             s.ram_procs = procs;
+            let in_relief = s.oom_guard.in_relief(Instant::now());
             if s.settings.realtime_compress
                 && !s.tabs[s.active].loading
                 && s.last_rt_trim.elapsed() >= Duration::from_secs(4)
                 && ws > 55.0
             {
                 s.last_rt_trim = Instant::now();
-                if s.last_cdp_purge.elapsed() >= Duration::from_secs(10) {
-                    s.cdp_purges += s.wv.cdp_purge_memory(ws > 110.0) as u64;
+                if !in_relief && ws > 140.0 && s.last_cdp_purge.elapsed() >= Duration::from_secs(10) {
+                    s.cdp_purges += s.wv.cdp_purge_memory(false, false) as u64;
                     s.last_cdp_purge = Instant::now();
                 }
-                let (_, eco) = s.wv.apply_realtime_compression();
+                let (_, eco) = s.wv.apply_realtime_compression(in_relief);
                 s.eco_procs = eco;
                 s.rt_trims += 1;
                 let (ws2, priv2, procs2) = memopt::tree_memory_mb();
@@ -1815,9 +1825,12 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
                         );
                     }
                     if s.settings.realtime_compress {
-                        s.cdp_purges += s.wv.cdp_purge_memory(false) as u64;
-                        s.last_cdp_purge = Instant::now();
-                        let (_, eco) = s.wv.apply_realtime_compression();
+                        let in_relief = s.oom_guard.in_relief(Instant::now());
+                        if !in_relief {
+                            s.cdp_purges += s.wv.cdp_purge_memory(false, false) as u64;
+                            s.last_cdp_purge = Instant::now();
+                        }
+                        let (_, eco) = s.wv.apply_realtime_compression(in_relief);
                         s.eco_procs = eco;
                         s.rt_trims += 1;
                         s.last_rt_trim = Instant::now();
@@ -1886,6 +1899,57 @@ fn on_wv_event(s: &mut State, hwnd: HWND, ev: WvEvent) {
         }
         WvEvent::AccelKey { vk, ctrl, shift, alt } => {
             let _ = handle_shortcut(s, hwnd, vk, ctrl, shift, alt);
+        }
+        WvEvent::ProcessFailed { tab_id, out_of_memory, browser_exited } => {
+            let _ = out_of_memory;
+            s.wv.suspend_background_tabs(true);
+            for did in s.wv.discard_idle_tabs() {
+                if let Some(idx) = s.tab_idx_by_id(did) {
+                    s.tabs[idx].discarded = true;
+                }
+            }
+            crate::cache::clear_all();
+            let _ = memopt::adaptive_compress_tree(true);
+
+            let action = s.oom_guard.record_crash(Instant::now());
+            if browser_exited {
+                s.wv.reset_after_browser_crash();
+                for t in &mut s.tabs {
+                    if t.engine == EngineMode::Pro {
+                        t.discarded = true;
+                        t.loading = false;
+                    }
+                }
+            }
+
+            if let Some(idx) = s.tab_idx_by_id(tab_id) {
+                s.tabs[idx].loading = false;
+                match action {
+                    memopt::OomAction::AutoReload => {
+                        s.oom_recoveries += 1;
+                        s.tabs[idx].status =
+                            "Memory guard active: page reloaded automatically (adaptive mode)"
+                                .into();
+                        if browser_exited {
+                            if idx == s.active {
+                                let u = s.tabs[idx].url.clone();
+                                let b = s.wv_bounds();
+                                s.tabs[idx].discarded = false;
+                                s.tabs[idx].loading = true;
+                                s.tabs[idx].load_started = Instant::now();
+                                s.wv.open_or_navigate(tab_id, &u, b);
+                            }
+                        } else {
+                            s.wv.reload(tab_id);
+                        }
+                    }
+                    memopt::OomAction::FallbackManual => {
+                        s.tabs[idx].status =
+                            "error: repeated out-of-memory crash — background tabs paused, press F5 or switch to Lite mode"
+                                .into();
+                    }
+                }
+            }
         }
     }
 }

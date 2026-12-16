@@ -15,10 +15,12 @@ use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN,
     COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+    COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_REASON, COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY,
     COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL, CreateCoreWebView2EnvironmentWithOptions,
     ICoreWebView2, ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8,
     ICoreWebView2_19, ICoreWebView2Controller, ICoreWebView2Environment,
-    ICoreWebView2EnvironmentOptions,
+    ICoreWebView2EnvironmentOptions, ICoreWebView2ProcessFailedEventArgs2,
 };
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
@@ -26,9 +28,9 @@ use webview2_com::{
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
     DownloadStartingEventHandler, ExecuteScriptCompletedHandler, GetCookiesCompletedHandler,
     IsDocumentPlayingAudioChangedEventHandler, NavigationCompletedEventHandler,
-    NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
-    TrySuspendCompletedHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler,
-    take_pwstr,
+    NavigationStartingEventHandler, NewWindowRequestedEventHandler, ProcessFailedEventHandler,
+    SourceChangedEventHandler, TrySuspendCompletedHandler, WebMessageReceivedEventHandler,
+    WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
@@ -103,6 +105,11 @@ pub enum WvEvent {
         ctrl: bool,
         shift: bool,
         alt: bool,
+    },
+    ProcessFailed {
+        tab_id: u64,
+        out_of_memory: bool,
+        browser_exited: bool,
     },
 }
 
@@ -271,7 +278,7 @@ impl WebViewManager {
     pub fn set_realtime_compress(&mut self, on: bool) {
         self.realtime_compress = on;
         if on {
-            self.apply_realtime_compression();
+            self.apply_realtime_compression(false);
         } else if let Some(aid) = self.active_tab {
             if let Some(t) = self.tabs.get(&aid) {
                 unsafe {
@@ -285,11 +292,24 @@ impl WebViewManager {
         }
     }
 
+    pub fn reset_after_browser_crash(&mut self) {
+        for (_, t) in self.tabs.drain() {
+            unsafe {
+                let _ = t.controller.Close();
+            }
+        }
+        self.pending.clear();
+        self.env = None;
+        self.env_creating = false;
+        self.active_tab = None;
+        self.extensions_booted = false;
+    }
+
     pub fn adblock_count(&self) -> u64 {
         self.adblock_hits.load(Ordering::Relaxed)
     }
 
-    /// Creates the WebView2 environment on the first Pro tab (lazy boot + ultra-low RAM flags).
+    /// Creates the WebView2 environment on the first Pro tab (lazy boot + adaptive OOM-safe flags).
     pub(super) fn ensure_env(&mut self) {
         if self.env.is_some() || self.env_creating {
             return;
@@ -300,17 +320,21 @@ impl WebViewManager {
         let _ = std::fs::create_dir_all(&profile_dir);
         let user_data = HSTRING::from(profile_dir.to_string_lossy().as_ref());
 
-        // v6 LumenMem ultra-low RAM Chromium arguments
-        let args = "--renderer-process-limit=1 \
+        // Adaptive RAM budget: prevents tight V8 heap caps from causing Out-of-Memory aborts
+        let sys_mem = memopt::system_memory_info();
+        let v8_heap_mb = memopt::recommended_v8_heap_mb(sys_mem.total_phys_mb);
+        let renderer_limit = memopt::recommended_renderer_limit(sys_mem.total_phys_mb);
+        let args = format!(
+            "--renderer-process-limit={renderer_limit} \
             --process-per-site \
             --disable-site-isolation-trials \
-            --js-flags=\"--optimize-for-size --max-old-space-size=160 --memory-reducer --memory-reducer-for-small-heaps\" \
-            --force-gpu-mem-discardable-limit-mb=32 \
-            --max-decoded-image-size-mb=8 \
+            --js-flags=\"--optimize-for-size --max-old-space-size={v8_heap_mb} --memory-reducer\" \
+            --force-gpu-mem-discardable-limit-mb=64 \
+            --max-decoded-image-size-mb=24 \
             --num-raster-threads=1 \
             --blink-settings=primaryFontCacheSize=262144,inactiveFontCacheSize=131072 \
-            --disk-cache-size=4194304 \
-            --media-cache-size=4194304 \
+            --disk-cache-size=8388608 \
+            --media-cache-size=8388608 \
             --disable-gpu-shader-disk-cache \
             --disable-gpu-memory-buffer-video-frames \
             --enable-features=UseEcoQoSForBackgroundProcess,QuickIntensiveWakeUpThrottlingAfterLoading,PartitionAllocMemoryReclaimer,PartitionAllocSortActiveSlotSpans,PartitionAllocSortSmallerSlotSpanFreeLists \
@@ -320,7 +344,7 @@ impl WebViewManager {
             --disable-crash-reporter \
             --disable-sync \
             --no-first-run"
-            .to_string();
+        );
 
         let opts = CoreWebView2EnvironmentOptions::default();
         unsafe {
@@ -738,12 +762,43 @@ impl WebViewManager {
                 );
             }
 
-            if self.realtime_compress {
+            let vis_init = self.active_tab == Some(tab_id);
+            if self.realtime_compress && !vis_init {
                 if let Ok(wv19) = webview.cast::<ICoreWebView2_19>() {
                     let _ = wv19
                         .SetMemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
                 }
             }
+
+            // 7b) Renderer / Browser ProcessFailed (OOM fault tolerance)
+            let tx_pf = self.tx.clone();
+            let _ = webview.add_ProcessFailed(
+                &ProcessFailedEventHandler::create(Box::new(move |_, args| {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                    let mut out_of_memory = false;
+                    let mut browser_exited = false;
+                    if let Some(args) = args {
+                        if args.ProcessFailedKind(&mut kind).is_ok() {
+                            browser_exited =
+                                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                        }
+                        if let Ok(a2) = args.cast::<ICoreWebView2ProcessFailedEventArgs2>() {
+                            let mut reason = COREWEBVIEW2_PROCESS_FAILED_REASON::default();
+                            if a2.Reason(&mut reason).is_ok() {
+                                out_of_memory =
+                                    reason == COREWEBVIEW2_PROCESS_FAILED_REASON_OUT_OF_MEMORY;
+                            }
+                        }
+                    }
+                    let _ = tx_pf.send(WvEvent::ProcessFailed {
+                        tab_id,
+                        out_of_memory,
+                        browser_exited,
+                    });
+                    Ok(())
+                })),
+                &mut tok,
+            );
 
             // 8) Synchronize extensions before initial navigation
             if !self.extensions_booted {
@@ -788,11 +843,7 @@ impl WebViewManager {
         if let Some(aid) = active_pro_tab {
             self.wake_tab_internal(aid);
         }
-        let target_active = if self.realtime_compress {
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-        } else {
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-        };
+        let target_active = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL;
         let ids: Vec<u64> = self.tabs.keys().copied().collect();
         for id in ids {
             let want_vis = active_pro_tab == Some(id);
@@ -838,11 +889,7 @@ impl WebViewManager {
     }
 
     fn wake_tab_internal(&mut self, tab_id: u64) {
-        let target = if self.realtime_compress {
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-        } else {
-            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
-        };
+        let target = COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL;
         if let Some(t) = self.tabs.get_mut(&tab_id) {
             if t.suspended {
                 unsafe {
@@ -903,15 +950,15 @@ impl WebViewManager {
         self.tabs.get(&tab_id).is_some_and(|t| t.muted)
     }
 
-    pub fn cdp_purge_memory(&self, critical: bool) -> usize {
+    pub fn cdp_purge_memory(&self, critical: bool, include_active: bool) -> usize {
         let mut purged = 0usize;
         let level = if critical {
             w!("{\"level\":\"critical\"}")
         } else {
             w!("{\"level\":\"moderate\"}")
         };
-        for t in self.tabs.values() {
-            if t.keep_awake || t.suspended {
+        for (id, t) in &self.tabs {
+            if t.keep_awake || t.suspended || (!include_active && self.active_tab == Some(*id)) {
                 continue;
             }
             unsafe {
@@ -933,11 +980,15 @@ impl WebViewManager {
         purged
     }
 
-    pub fn apply_realtime_compression(&self) -> (usize, usize) {
-        for t in self.tabs.values() {
+    pub fn apply_realtime_compression(&self, relief_mode: bool) -> (usize, usize) {
+        for (id, t) in &self.tabs {
             unsafe {
                 if let Ok(wv19) = t.webview.cast::<ICoreWebView2_19>() {
-                    let lvl = if t.keep_awake {
+                    let keep_normal = t.keep_awake
+                        || t.playing_audio
+                        || self.active_tab == Some(*id)
+                        || !self.realtime_compress;
+                    let lvl = if keep_normal {
                         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
                     } else {
                         COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
@@ -946,7 +997,7 @@ impl WebViewManager {
                 }
             }
         }
-        memopt::adaptive_compress_tree(self.has_any_keep_awake())
+        memopt::adaptive_compress_tree(self.has_any_keep_awake() || relief_mode)
     }
 
     pub fn suspend_background_tabs(&mut self, force_now: bool) -> usize {

@@ -256,6 +256,8 @@ pub struct State {
     pub eco_procs: usize,
     pub rt_trims: u64,
     pub cdp_purges: u64,
+    pub oom_guard: crate::memopt::OomGuard,
+    pub oom_recoveries: u64,
     pub ext_ui_opened: u64,
     pub google_session_active: bool,
     pub store_installed: u64,

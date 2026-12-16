@@ -9,9 +9,11 @@ A lightweight, high-DPI Windows web browser written in Rust with a hybrid **Lite
 - **Hybrid Dual Engine (`Lite` / `Pro`)**
   - **Lite engine:** Pure Win32 GDI + WinHTTP renderer for instant, ultra-low-RAM reading, documentation, search, and built-in pages (`lumen://settings`, `lumen://extensions`, `lumen://import`, `lumen://bookmarks`, `lumen://history`, `lumen://downloads`).
   - **Pro engine:** Embedded Windows WebView2 runtime activated on demand for modern web apps (YouTube, Spotify/DRM media, Twitch, Google Account sign-in, GitHub) and full DevTools (`F12`).
-- **Low-Memory Design & Real-Time Compression**
-  - Working-set trimming (`EmptyWorkingSet`), background tab suspension / sleeping, CDP cache/GC purges, and adaptive Windows EcoQoS (`SetProcessInformation`) for background WebView2 processes.
+- **Low-Memory Design & OOM Fault-Tolerance**
+  - Working-set trimming (`SetProcessWorkingSetSizeEx`), background tab suspension / sleeping, CDP cache/GC purges on background tabs, and adaptive Windows EcoQoS (`SetProcessInformation`) for background WebView2 processes.
+  - Dynamic V8 heap & renderer scaling based on physical system RAM (`GlobalMemoryStatusEx`) plus automatic `ProcessFailed` Out-of-Memory recovery with crash-loop protection.
   - Real-time process tree memory readout directly in the top bar (one-click trim pill).
+  - See [BENCHMARKS.md](BENCHMARKS.md) for measured head-to-head memory comparisons against Microsoft Edge and Google Chrome (`41–48 MB` Working Set; `-94%` to `-97%` Working Set and `-54%` to `-97%` Private Bytes).
 - **Extensions (Chrome MV2/MV3 & Firefox Add-ons)**
   - One-click download & install from the Chrome Web Store and Firefox Add-ons (AMO), or load unpacked extensions from disk.
   - Built-in toolbar Extensions popup that opens an extension's native popup UI (`default_popup`) or options page in a dedicated host window.

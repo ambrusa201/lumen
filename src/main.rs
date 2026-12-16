@@ -252,6 +252,8 @@ fn main() {
             eco_procs: 0,
             rt_trims: 0,
             cdp_purges: 0,
+            oom_guard: memopt::OomGuard::default(),
+            oom_recoveries: 0,
             ext_ui_opened: 0,
             google_session_active: false,
             store_installed: 0,
