@@ -1,0 +1,42 @@
+[package]
+name = "lumen"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Lightweight, high-DPI Windows web browser with a hybrid Lite/WebView2 engine and Chrome/Firefox extension support."
+
+[dependencies]
+# Win32 + WinHTTP + GDI (Lite engine) + Windows built-in WebView2 COM (Pro engine).
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Networking_WinHttp",
+    "Win32_System_Memory",
+    "Win32_System_LibraryLoader",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+webview2-com = "0.39.1"
+windows-core = "0.62"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_WindowsAndMessaging",
+] }
+miniz_oxide = "0.8"
+
+[profile.dev]
+opt-level = "z"
+lto = true
+strip = true
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
