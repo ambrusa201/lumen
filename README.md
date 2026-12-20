@@ -62,7 +62,7 @@ A lightweight, high-DPI Windows web browser written in Rust with a hybrid **Lite
 
 ### Prerequisites
 - Windows 10 or Windows 11 (x64)
-- [Rust](https://www.rust-lang.org/tools/install) (edition 2024 toolchain, MSVC target)
+- [Rust](https://www.rust-lang.org/tools/install){target="_blank"} (edition 2024 toolchain, MSVC target)
 - Microsoft Edge WebView2 Runtime (preinstalled on Windows 11 and most Windows 10 systems; only needed when using **Pro** mode)
 
 ### Build & Run
